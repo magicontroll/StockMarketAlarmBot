@@ -2,8 +2,13 @@ name: BIST Heikin Ashi Bot
 
 on:
   schedule:
-    - cron: '20 15 * * 1-5'
+    - cron: '35 15 * * 1-5'
   workflow_dispatch:
+    inputs:
+      check_telegram:
+        description: Check Telegram connection and run unit tests
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,7 +31,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Run unit tests
+        if: ${{ inputs.check_telegram }}
+        run: python -m unittest -v
+
+      - name: Check Telegram connection
+        if: ${{ inputs.check_telegram }}
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python bot.py --check-telegram
+
       - name: Run bot
+        if: ${{ !inputs.check_telegram }}
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
