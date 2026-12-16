@@ -1,5 +1,6 @@
 import argparse
 import os
+import sqlite3
 import sys
 from datetime import date, datetime, time, timedelta, timezone
 from math import isfinite
@@ -7,6 +8,7 @@ from pathlib import Path
 from statistics import fmean
 from time import sleep
 
+from delivery import Rejected, open_ledger
 from strategy import Analysis, Candle, SignalLevel, analyze, classify_signal
 
 
@@ -139,6 +141,8 @@ def telegram_request(method: str, token: str, payload: dict, error_message: str)
         if method == "getChat" and status >= 500 and attempt == 0:
             sleep(2)
             continue
+        if status in (400, 401, 403, 404):
+            raise Rejected(f"{error_message} HTTP {status}")
         if status not in (200, 429):
             raise ValueError(f"{error_message} HTTP {status}")
         try:
@@ -153,6 +157,8 @@ def telegram_request(method: str, token: str, payload: dict, error_message: str)
             if isinstance(wait, int) and 0 < wait <= 30:
                 sleep(wait)
                 continue
+        if status == 429 and data.get("ok") is False:
+            raise Rejected(f"{error_message} HTTP 429")
         if status != 200 or data.get("ok") is not True:
             raise ValueError(f"{error_message} HTTP {status}")
 
@@ -223,10 +229,15 @@ def main() -> int:
         return 0
 
     now = datetime.now(ISTANBUL_TIME)
+    scheduled = os.getenv("GITHUB_EVENT_NAME") == "schedule"
+    backup = os.getenv("BIST_BACKUP_REQUEST", "")
+    if backup and (backup != f"BIST backup {now.date()}" or now.time() < time(18, 45)):
+        print("Yedek tarama isteği geçersiz veya zamanı geçmiş.", file=sys.stderr)
+        return 1
     if not args.compare:
         if now.time() < SCAN_TIME:
             print(f"{now.isoformat()}: {SCAN_TIME:%H.%M} öncesinde günlük tarama yapılmadı.")
-            return int(os.getenv("GITHUB_EVENT_NAME") == "schedule")
+            return int(scheduled)
         if is_market_closed(now.date()):
             print(f"{now.date()}: Piyasa kapalı.")
             return 0
@@ -244,6 +255,15 @@ def main() -> int:
     if not symbols:
         print("Takip listesi boş.", file=sys.stderr)
         return 1
+    if live:
+        try:
+            ledger = open_ledger(now.date())
+        except (ValueError, sqlite3.Error, OSError):
+            print("Bildirim kaydı okunamadı. Gönderim durduruldu.", file=sys.stderr)
+            return 1
+        if (scheduled or backup) and ledger.complete:
+            print(f"{now.date()} taraması zaten tamamlandı.")
+            return 0
     print(f"Tarama başlangıcı {now.isoformat()}, sembol sayısı {len(symbols)}")
     failed = False
     for symbol in symbols:
@@ -262,23 +282,37 @@ def main() -> int:
             if level is not None:
                 message = format_alert(symbol, candle, latest, level)
                 if live:
-                    send_telegram(message, token, chat_id)
-                    print(f"{symbol}: Telegram bildirimi gönderildi.")
+                    if datetime.now(ISTANBUL_TIME).date() != now.date():
+                        raise ValueError("İşlem günü değişti, bildirim durduruldu.")
+                    sent = ledger.deliver(symbol, level, lambda: send_telegram(message, token, chat_id))
+                    print(f"{symbol}: " + ("Telegram bildirimi gönderildi." if sent else "Daha önce gönderildi."))
                 else:
                     print(message)
             elif latest.volume_ratio is None and len(candles) >= 21:
                 raise ValueError("Son 21 mumda eksik veya geçersiz hacim var.")
             elif None in (latest.k, latest.d, latest.bollinger_middle, latest.volume_ratio):
                 print(f"{symbol}: Gösterge için yeterli veri yok.")
+                if live and len(candles) < 32:
+                    failed = True
             else:
                 print(f"{symbol}: Yeni bildirim koşulu oluşmadı.")
         except ModuleNotFoundError as error:
             print(f"Eksik Python paketi: {error.name}. requirements.txt dosyasını yükleyin.", file=sys.stderr)
             return 1
+        except (sqlite3.Error, OSError):
+            print("Yerel bildirim kaydına erişilemedi.", file=sys.stderr)
+            return 1
         except ValueError as error:
             print(f"{symbol}: {error}", file=sys.stderr)
             failed = True
 
+    if live and not failed:
+        try:
+            ledger.finish()
+        except (ValueError, sqlite3.Error, OSError) as error:
+            print(f"Tarama tamamlanamadı. {error}", file=sys.stderr)
+            return 1
+        print(f"{now.date()} taraması tamamlandı.")
     return int(failed)
 
 
