@@ -1,10 +1,11 @@
 import argparse
 import os
 import sys
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from math import isfinite
 from pathlib import Path
 from statistics import fmean
+from time import sleep
 
 from strategy import Analysis, Candle, SignalLevel, analyze, classify_signal
 
@@ -16,7 +17,12 @@ COMPARISON_HORIZON = 5
 OHLCV = ["Open", "High", "Low", "Close", "Volume"]
 
 
+class HistoryUnavailable(ValueError):
+    """Temporary download failure or a missing daily close."""
+
+
 def load_history(symbol: str, period: str) -> list[Candle]:
+    import pandas as pd
     import yfinance as yf
 
     try:
@@ -25,15 +31,22 @@ def load_history(symbol: str, period: str) -> list[Candle]:
             ignore_tz=True, multi_level_index=False, progress=False, timeout=15,
         )
     except Exception as error:
-        raise ValueError(f"Yahoo Finance verisi alınamadı ({type(error).__name__}).") from error
+        raise HistoryUnavailable(f"Yahoo Finance verisi alınamadı ({type(error).__name__}).") from error
 
     if frame is None or frame.empty:
-        raise ValueError("Yahoo Finance mum verisi dönmedi.")
-    if not set(OHLCV).issubset(frame.columns) or not frame.index.is_unique:
+        raise HistoryUnavailable("Yahoo Finance mum verisi dönmedi.")
+    if not frame.columns.is_unique or not set(OHLCV).issubset(frame.columns):
+        raise ValueError("Yahoo Finance sütunları eksik veya tekrarlı.")
+    if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.hasnans:
+        raise ValueError("Yahoo Finance tarihleri geçersiz.")
+    if frame.index.tz is not None:
+        frame = frame.tz_convert(ISTANBUL_TIME)
+    if not frame.index.normalize().is_unique:
         raise ValueError("Yahoo Finance verisinin sütunları veya tarihleri geçersiz.")
 
     candles = []
-    for timestamp, opening, high, low, closing, volume in frame[OHLCV].sort_index().itertuples(name=None):
+    numeric = frame[OHLCV].apply(pd.to_numeric, errors="coerce").astype(float)
+    for timestamp, opening, high, low, closing, volume in numeric.sort_index().itertuples(name=None):
         if not all(isfinite(value) and value > 0 for value in (opening, high, low, closing)):
             raise ValueError(f"{timestamp.date()} için fiyat verisi eksik veya geçersiz.")
         if not low <= min(opening, closing) <= max(opening, closing) <= high:
@@ -43,12 +56,43 @@ def load_history(symbol: str, period: str) -> list[Candle]:
     return candles
 
 
+def load_daily_close(symbol: str, now: datetime) -> list[Candle]:
+    for delay in (5, 15, 0):
+        try:
+            candles = closed_candles(load_history(symbol, "6mo"), now)
+            if not candles or candles[-1].day != now.date():
+                raise HistoryUnavailable(f"{now.date()} tarihli kapanış henüz yok.")
+            return candles
+        except HistoryUnavailable as error:
+            if not delay:
+                raise
+            print(f"{symbol}: {error} {delay} saniye sonra tekrar denenecek.")
+            sleep(delay)
+
+
 def closed_candles(candles: list[Candle], now: datetime) -> list[Candle]:
     local_now = now.astimezone(ISTANBUL_TIME)
     cutoff = local_now.date()
     if local_now.time() < SCAN_TIME:
         cutoff -= timedelta(days=1)
-    return [candle for candle in candles if candle.day <= cutoff]
+    return [candle for candle in candles if candle.day <= cutoff and candle.day.weekday() < 5]
+
+
+# Full-day closures only. Half days still have a daily close.
+# https://borsaistanbul.com/resmi-tatil-gunleri
+FIXED_CLOSURES = {(1, 1), (4, 23), (5, 1), (5, 19), (7, 15), (8, 30), (10, 29)}
+MOVING_CLOSURES = {
+    2026: {(3, 20), (3, 21), (3, 22), (5, 27), (5, 28), (5, 29), (5, 30)},
+}
+
+
+def is_market_closed(day: date) -> bool:
+    month_day = (day.month, day.day)
+    return (
+        day.weekday() >= 5
+        or month_day in FIXED_CLOSURES
+        or month_day in MOVING_CLOSURES.get(day.year, set())
+    )
 
 
 def format_alert(symbol: str, candle: Candle, result: Analysis, level: SignalLevel) -> str:
@@ -78,18 +122,50 @@ def format_alert(symbol: str, candle: Candle, result: Analysis, level: SignalLev
 def telegram_request(method: str, token: str, payload: dict, error_message: str) -> None:
     import requests
 
-    try:
-        response = requests.post(
-            f"https://api.telegram.org/bot{token}/{method}",
-            json=payload,
-            timeout=30,
-        )
-        response.raise_for_status()
-        if not response.json().get("ok"):
-            raise ValueError(error_message)
-    except requests.RequestException as error:
-        status = error.response.status_code if error.response is not None else "bağlantı hatası"
-        raise ValueError(f"{error_message} ({status})") from None
+    for attempt in range(2):
+        try:
+            response = requests.post(
+                f"https://api.telegram.org/bot{token}/{method}",
+                json=payload, timeout=30, allow_redirects=False,
+            )
+        except requests.RequestException:
+            # A timed-out send may already have reached the chat.
+            if method == "getChat" and attempt == 0:
+                sleep(2)
+                continue
+            raise ValueError(f"{error_message} Bağlantı hatası.") from None
+
+        status = response.status_code
+        if method == "getChat" and status >= 500 and attempt == 0:
+            sleep(2)
+            continue
+        if status not in (200, 429):
+            raise ValueError(f"{error_message} HTTP {status}")
+        try:
+            data = response.json()
+        except ValueError:
+            raise ValueError(f"{error_message} Geçersiz JSON yanıtı.") from None
+        if not isinstance(data, dict):
+            raise ValueError(f"{error_message} Geçersiz API yanıtı.")
+        if status == 429 and attempt == 0:
+            parameters = data.get("parameters")
+            wait = parameters.get("retry_after") if isinstance(parameters, dict) else None
+            if isinstance(wait, int) and 0 < wait <= 30:
+                sleep(wait)
+                continue
+        if status != 200 or data.get("ok") is not True:
+            raise ValueError(f"{error_message} HTTP {status}")
+
+        result = data.get("result")
+        if not isinstance(result, dict):
+            raise ValueError(f"{error_message} Telegram sonucu eksik.")
+        chat = result if method == "getChat" else result.get("chat")
+        if not isinstance(chat, dict) or "id" not in chat:
+            raise ValueError(f"{error_message} Hedef sohbet bilgisi eksik.")
+        target = str(payload["chat_id"])
+        if target.lstrip("-").isdigit() and str(chat["id"]) != target:
+            raise ValueError("Telegram yanıtındaki sohbet hedefle uyuşmuyor.")
+        return
 
 
 def send_telegram(message: str, token: str, chat_id: str) -> None:
@@ -133,7 +209,8 @@ def main() -> int:
     mode.add_argument("--check-telegram", action="store_true", help="Telegram bağlantısını ve sohbeti doğrula")
     args = parser.parse_args()
 
-    token, chat_id = os.getenv("TELEGRAM_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
+    token = os.getenv("TELEGRAM_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if args.check_telegram:
         if not (token and chat_id):
             parser.error("Telegram kontrolü için TELEGRAM_TOKEN ve TELEGRAM_CHAT_ID gerekli.")
@@ -146,9 +223,15 @@ def main() -> int:
         return 0
 
     now = datetime.now(ISTANBUL_TIME)
-    if not args.compare and (now.weekday() >= 5 or now.time() < SCAN_TIME):
-        print(f"Günlük tarama hafta içi İstanbul saatiyle {SCAN_TIME:%H.%M} itibarıyla çalışır.")
-        return 0
+    if not args.compare:
+        if now.time() < SCAN_TIME:
+            print(f"{now.isoformat()}: {SCAN_TIME:%H.%M} öncesinde günlük tarama yapılmadı.")
+            return int(os.getenv("GITHUB_EVENT_NAME") == "schedule")
+        if is_market_closed(now.date()):
+            print(f"{now.date()}: Piyasa kapalı.")
+            return 0
+        if now.year not in MOVING_CLOSURES:
+            print(f"Uyarı: {now.year} için değişken tatiller takvime eklenmeli.", file=sys.stderr)
 
     live = not (args.dry_run or args.compare)
     if live and not (token and chat_id):
@@ -157,21 +240,23 @@ def main() -> int:
     if args.compare:
         print("Fiyat değişimi: Sinyalden sonraki normal açılıştan beşinci seans kapanışına, masraflar hariç.")
 
-    symbols = dict.fromkeys(SYMBOLS_PATH.read_text(encoding="utf-8").split())
+    symbols = dict.fromkeys(SYMBOLS_PATH.read_text(encoding="utf-8-sig").upper().split())
+    if not symbols:
+        print("Takip listesi boş.", file=sys.stderr)
+        return 1
+    print(f"Tarama başlangıcı {now.isoformat()}, sembol sayısı {len(symbols)}")
     failed = False
     for symbol in symbols:
         try:
-            candles = closed_candles(load_history(symbol, "2y" if args.compare else "6mo"), now)
-            if not candles or (not args.compare and candles[-1].day != now.date()):
-                print(f"{symbol}: Güncel kapanmış mum yok.")
-                continue
-
-            results = analyze(candles)
             if args.compare:
-                print_comparison(symbol, candles, results)
+                candles = closed_candles(load_history(symbol, "2y"), now)
+                if not candles:
+                    raise ValueError("Karşılaştırma için kapanmış mum yok.")
+                print_comparison(symbol, candles, analyze(candles))
                 continue
 
-            latest = results[-1]
+            candles = load_daily_close(symbol, now)
+            latest = analyze(candles)[-1]
             candle = candles[-1]
             level = classify_signal(candle, latest)
             if level is not None:
@@ -181,6 +266,8 @@ def main() -> int:
                     print(f"{symbol}: Telegram bildirimi gönderildi.")
                 else:
                     print(message)
+            elif latest.volume_ratio is None and len(candles) >= 21:
+                raise ValueError("Son 21 mumda eksik veya geçersiz hacim var.")
             elif None in (latest.k, latest.d, latest.bollinger_middle, latest.volume_ratio):
                 print(f"{symbol}: Gösterge için yeterli veri yok.")
             else:
