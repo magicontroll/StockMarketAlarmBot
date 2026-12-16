@@ -1,8 +1,18 @@
 name: BIST Heikin Ashi Bot
 
 on:
+  push:
+    branches: ['**']
+    paths:
+      - 'backup.txt'
+      - '*.py'
+      - 'requirements.txt'
+      - '.github/workflows/main.yml'
   schedule:
+    # Prepare early. No market request before 18:35 in Istanbul.
+    - cron: '28 15 * * 1-5'
     - cron: '35 15 * * 1-5'
+    - cron: '45 15 * * 1-5'
   workflow_dispatch:
     inputs:
       check_telegram:
@@ -14,37 +24,93 @@ permissions:
   contents: read
 
 jobs:
-  run-bot:
+  validate:
+    if: >-
+      (github.event_name == 'push' && github.ref != 'refs/heads/bist-state') ||
+      (github.event_name == 'workflow_dispatch' && inputs.check_telegram)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: bist-test-${{ github.ref }}
+      cancel-in-progress: false
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
+          cache: pip
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install -r requirements.txt
+          python -m pip check
 
       - name: Run unit tests
-        if: ${{ inputs.check_telegram }}
         run: python -m unittest -v
 
       - name: Check Telegram connection
-        if: ${{ inputs.check_telegram }}
+        if: github.event_name == 'workflow_dispatch' && inputs.check_telegram
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python bot.py --check-telegram
 
-      - name: Run bot
-        if: ${{ !inputs.check_telegram }}
+  scan:
+    if: >-
+      (github.ref == 'refs/heads/main' && (github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && !inputs.check_telegram))) ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/bist-state' &&
+      (startsWith(github.event.head_commit.message, 'BIST backup ') ||
+      github.event.head_commit.message == 'BIST ledger test'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 23
+    permissions:
+      contents: write
+    concurrency:
+      group: bist-live-scan
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.head_commit.message == 'BIST ledger test' && github.sha || 'main' }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install and verify
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip check
+          python -m unittest -v
+      - name: Test state storage without Telegram
+        if: github.event_name == 'push' && github.event.head_commit.message == 'BIST ledger test'
         env:
+          LEDGER_TOKEN: ${{ github.token }}
+        run: python delivery.py
+      - name: Wait for the Istanbul close
+        if: github.event.schedule == '28 15 * * 1-5'
+        run: |
+          python - <<'PY'
+          from datetime import datetime
+          from time import sleep
+          from zoneinfo import ZoneInfo
+          now = datetime.now(ZoneInfo("Europe/Istanbul"))
+          delay = (now.replace(hour=18, minute=35, second=0, microsecond=0) - now).total_seconds()
+          if 0 < delay <= 480:
+              sleep(delay)
+          PY
+      - name: Run bot
+        if: github.event_name != 'push' || startsWith(github.event.head_commit.message, 'BIST backup ')
+        env:
+          BIST_BACKUP_REQUEST: ${{ github.event_name == 'push' && github.event.head_commit.message || '' }}
+          LEDGER_TOKEN: ${{ github.token }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python bot.py

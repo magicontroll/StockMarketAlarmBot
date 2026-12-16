@@ -7,6 +7,38 @@ from unittest.mock import patch
 
 
 class StrategyTests(unittest.TestCase):
+    def test_heikin_ashi_uses_previous_ha_open_and_close(self):
+        from strategy import Candle, analyze
+
+        # HA opens: 11, 11.25, 10.875. HA closes: 11.5, 10.5, 11.
+        candles = [
+            Candle(date(2026, 12, 1), 10, 15, 9, 12, 100),
+            Candle(date(2026, 12, 2), 12, 12, 8, 10, 100),
+            Candle(date(2026, 12, 3), 11, 12, 10, 11, 100),
+        ]
+        self.assertEqual([row.red for row in analyze(candles)], [False, True, False])
+
+    def test_stoch_rsi_warmup_and_smoothing_against_reference(self):
+        from strategy import stochastic_rsi
+
+        # Reference computed with seeded pandas ewm(alpha=1/14) and rolling windows.
+        closes = [Random(seed).uniform(30, 140) for seed in range(33)]
+        k, d = stochastic_rsi(closes)
+        self.assertEqual(k[:29], [None] * 29)
+        self.assertEqual(d[:31], [None] * 31)
+        self.assertAlmostEqual(k[29], 44.6723543766)
+        self.assertAlmostEqual(d[31], 40.9075263428)
+        self.assertAlmostEqual(d[32], 33.4153663723)
+        self.assertEqual(stochastic_rsi([100] * 40), ([None] * 40, [None] * 40))
+
+    def test_equality_resets_the_cross_and_repeated_turns_do_not_repeat_alerts(self):
+        from strategy import detect_turns
+
+        k = [10] * 5 + [20, 12, 23, 10, 20, 21, 19, 23]
+        turns = detect_turns([True] * len(k), k, [12] * len(k))
+        self.assertEqual([i for i, turn in enumerate(turns) if turn.crossover], [5])
+        self.assertEqual([i for i, turn in enumerate(turns) if turn.confirmed], [10])
+
     def test_crossover_and_confirmation_are_separate_events(self):
         from strategy import detect_turns
 

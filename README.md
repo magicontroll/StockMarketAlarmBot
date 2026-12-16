@@ -14,7 +14,7 @@ BIST takip listesini günlük kapanışta tarar. Telegram bildirimi teknik sinya
 | Olumlu teknik sinyal | `%K` alt bölgeden çıkar ve fiyat veya hacim teyidinden biri sağlanır. |
 | Güçlü teknik sinyal | `%K` alt bölgeden çıkar ve hem fiyat hem hacim teyidi sağlanır. |
 
-Hacim teyidi, hacmin önceki 20 mumun ortalamasına ulaşmasıdır. Fiyat teyidi, normal kapanışın son 20 normal kapanışın ortalaması olan Bollinger orta bandını aşmasıdır. İki teyit de yoksa izleme bildiriminin ardından ek mesaj oluşmaz. Stoch RSI, `14, 14, 3, 3` ayarlarıyla Heikin Ashi kapanışından hesaplanır. Etiketler bu koşulları özetler ve bir başarı olasılığı ifade etmez. Aynı gün bot yeniden çalıştırılırsa aynı sinyal için tekrar mesaj gidebilir.
+Hacim teyidi, hacmin önceki 20 mumun ortalamasına ulaşmasıdır. Fiyat teyidi, normal kapanışın son 20 normal kapanışın ortalaması olan Bollinger orta bandını aşmasıdır. İki teyit de yoksa izleme bildiriminin ardından ek mesaj oluşmaz. Stoch RSI, `14, 14, 3, 3` ayarlarıyla Heikin Ashi kapanışından hesaplanır. Etiketler bu koşulları özetler ve bir başarı olasılığı ifade etmez.
 
 Tarama güncel günlük mumu İstanbul saatiyle 18.35 itibarıyla değerlendirir. Bu saat, BIST kapanış seansı ve Yahoo Finance'ın bildirdiği 15 dakikalık veri gecikmesi için pay bırakır. Güncel mum yoksa veya veri yetersizse bot o hisse için bildirim üretmez.
 
@@ -40,9 +40,27 @@ KTLEV.IS
    - `TELEGRAM_CHAT_ID`: Bildirim gonderilecek sohbet ID'si
 3. Actions sekmesinde **BIST Heikin Ashi Bot → Run workflow** yolunu açın. **Check Telegram connection and run unit tests** seçeneği birim testlerini çalıştırır ve hedef sohbeti mesaj göndermeden doğrular.
 
-Workflow hafta içi her gün `15:35 UTC` saatinde, yani İstanbul saatiyle yaklaşık `18:35`'te çalışır. GitHub Actions zamanlamaları birkaç dakika gecikebilir.
+### Zamanlama ve yedek tarama
+
+Hafta içi İstanbul saatiyle 18.28'de kurulum ve testler başlar. Hazırlık erken biterse 18.35'e kadar beklenir. 18.35'te ayrıca normal zamanlayıcı, 18.45'te yedek zamanlayıcı tetiklenir. Tüm taramalar sırayla çalışır. Başarılı bir günlük kayıt varsa sonraki otomatik denemeler veri çekmeden çıkar. GitHub kuyruğu gecikebilir. Gece yarısını geçip ertesi sabaha sarkan otomatik çalışma hata olarak kaydedilir. Elle canlı tarama için `main` dalında bağlantı kontrolünü işaretlemeden çalıştırın.
+
+GitHub zamanlayıcısından bağımsız bir yedek tetikleyici 18.45'te günlük kaydı kontrol edebilir. Tarama tamamlanmadıysa yalnızca `bist-state` dalındaki `backup.txt` dosyasına o günün ISO tarihini yazar. Commit mesajı tam olarak `BIST backup YYYY-MM-DD` olmalıdır. Bot İstanbul'da aynı gün 18.45'ten sonra bu isteği kabul eder ve güncel `main` kodunu çalıştırır. Bu yol da çalışan bir GitHub Actions hizmeti gerektirir. Durum dalındaki iş akışı dosyası tetikleyiciyi tanımlar. Tetikleme kuralları ileride değişirse bu dosyayı da güncelleyin.
+
+### Tekrarlanan mesajların önlenmesi
+
+Kurulumda `bist-state` dalını bu iş akışını içeren sürümden bir kez oluşturun. Bu dalı silmeyin veya sıfırlamayın. Tarama işi geçici GitHub yetkisiyle `sessions/YYYY-MM-DD.json` dosyasını günceller. Her gün için tek hedef sohbet varsayılır. Sembol ve sinyal seviyesi birlikte özetlenir. Token, sohbet kimliği ve mesaj metni kayda yazılmaz. Durum dalındaki dosyalar deponun görünürlüğünü paylaşır. `BIST ledger test` mesajıyla `backup.txt` dosyasını güncellemek Telegram'a bağlanmadan ayrı bir test kaydını yazıp okur.
+
+Gönderim öncesi `pending`, Telegram onayından sonra `sent` kaydedilir. Açıkça reddedilen istekler yeniden denenebilir. Bağlantı kesilirse veya onay kaydedilemezse otomatik tekrar engellenir. Bu durumda önce Telegram'ı ve çalışma kaydını kontrol edin. Teslimi doğruladıysanız ilgili `pending` değerini `sent` yapın. Mesajın kesinlikle ulaşmadığını doğruladıysanız yalnızca ilgili anahtarı silin. Aynı gün gerekirse elle yeniden çalıştırın. Anahtar, büyük harfli tam sembol, `|` ve seviye adının (`WATCH`, `POSITIVE`, `STRONG`) SHA-256 özetidir. Belirsiz bir teslimi yeniden denemek çift mesaj oluşturabilir.
+
+Yerel çalıştırmada `.bist.sqlite3` dosyası kullanılır. Bu kayıt GitHub ile paylaşılmaz. Otomatik bot çalışırken yerel denemeler için `--dry-run` kullanın.
+
+Bot geçici veri kesintisinde veya güncel kapanış eksikse 5 ve 15 saniye bekleyerek iki kez daha dener. İlgili sembol için veri hâlâ eksikse diğer semboller taranır ve çalışma hata ile biter. Yeniden çalıştırmadan önce hangi bildirimlerin gönderildiğini kontrol edin. Telegram gönderiminde zaman aşımı yaşanırsa teslim durumu belirsiz kalır.
+
+Tam gün tatilleri [Borsa İstanbul takviminden](https://borsaistanbul.com/resmi-tatil-gunleri) kontrol edin. Sabit tatiller ve 2026 yılının değişken tatilleri tanımlı. Yarım günlerde tarama saati 18.35 olarak kalır. Yeni yılın değişken tatillerini `bot.py` içindeki `MOVING_CLOSURES` tablosuna ekleyin. Takvim eksiği varsa bot uyarı yazar ve güncel kapanışı kontrol eder.
 
 ## Yerelde çalıştırma
+
+Python 3.11 veya daha yeni bir sürüm kullanın.
 
 PowerShell:
 
