@@ -40,9 +40,15 @@ KTLEV.IS
    - `TELEGRAM_CHAT_ID`: Bildirim gonderilecek sohbet ID'si
 3. Actions sekmesinde **BIST Heikin Ashi Bot → Run workflow** yolunu açın. **Check Telegram connection and run unit tests** seçeneği birim testlerini çalıştırır ve hedef sohbeti mesaj göndermeden doğrular.
 
-Workflow hafta içi her gün `15:35 UTC` saatinde, yani İstanbul saatiyle yaklaşık `18:35`'te çalışır. GitHub Actions zamanlamaları birkaç dakika gecikebilir.
+GitHub Actions hafta içi `15:35 UTC` (İstanbul 18.35) için planlanır. İş kuyruğu başlangıcı geciktirebilir. Gece yarısını geçip ertesi sabaha sarkan otomatik çalışmada taramanın atlandığı hata olarak kaydedilir. Ana dal dışındaki kod değişikliklerinde yalnızca testler çalışır. Elle başlatırken bağlantı kontrolü seçilmezse canlı tarama yapılır.
+
+Bot geçici veri kesintisinde veya güncel kapanış eksikse 5 ve 15 saniye bekleyerek iki kez daha dener. İlgili sembol için veri hâlâ eksikse diğer semboller taranır ve çalışma hata ile biter. Yeniden çalıştırmadan önce hangi bildirimlerin gönderildiğini kontrol edin. Telegram gönderiminde zaman aşımı yaşanırsa teslim durumu belirsiz kalır.
+
+Tam gün tatilleri [Borsa İstanbul takviminden](https://borsaistanbul.com/resmi-tatil-gunleri) kontrol edin. Sabit tatiller ve 2026 yılının değişken tatilleri tanımlı. Yarım günlerde tarama saati 18.35 olarak kalır. Yeni yılın değişken tatillerini `bot.py` içindeki `MOVING_CLOSURES` tablosuna ekleyin. Takvim eksiği varsa bot uyarı yazar ve güncel kapanışı kontrol eder.
 
 ## Yerelde çalıştırma
+
+Python 3.11 veya daha yeni bir sürüm kullanın.
 
 PowerShell:
 
