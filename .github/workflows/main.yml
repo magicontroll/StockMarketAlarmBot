@@ -8,11 +8,6 @@ on:
       - '*.py'
       - 'requirements.txt'
       - '.github/workflows/main.yml'
-  schedule:
-    # Prepare early. No market request before 18:35 in Istanbul.
-    - cron: '28 15 * * 1-5'
-    - cron: '35 15 * * 1-5'
-    - cron: '45 15 * * 1-5'
   workflow_dispatch:
     inputs:
       check_telegram:
@@ -63,8 +58,7 @@ jobs:
 
   scan:
     if: >-
-      (github.ref == 'refs/heads/main' && (github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && !inputs.check_telegram))) ||
+      (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !inputs.check_telegram) ||
       (github.event_name == 'push' && github.ref == 'refs/heads/bist-state' &&
       (startsWith(github.event.head_commit.message, 'BIST backup ') ||
       github.event.head_commit.message == 'BIST ledger test'))
@@ -94,18 +88,6 @@ jobs:
         env:
           LEDGER_TOKEN: ${{ github.token }}
         run: python delivery.py
-      - name: Wait for the Istanbul close
-        if: github.event.schedule == '28 15 * * 1-5'
-        run: |
-          python - <<'PY'
-          from datetime import datetime
-          from time import sleep
-          from zoneinfo import ZoneInfo
-          now = datetime.now(ZoneInfo("Europe/Istanbul"))
-          delay = (now.replace(hour=18, minute=35, second=0, microsecond=0) - now).total_seconds()
-          if 0 < delay <= 480:
-              sleep(delay)
-          PY
       - name: Run bot
         if: github.event_name != 'push' || startsWith(github.event.head_commit.message, 'BIST backup ')
         env:
