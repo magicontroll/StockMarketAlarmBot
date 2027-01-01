@@ -310,13 +310,13 @@ def main() -> int:
             failed_symbols.append(symbol.removesuffix(".IS"))
 
     failed = bool(failed_symbols)
-    if live and failed:
+    if live and failed and backup:
         warning = f"Uyarı · {now.date():%d.%m.%Y} taramasında hata oluştu: {', '.join(failed_symbols)}"
         try:
             send_telegram(warning, token, chat_id)
         except ValueError:
             print("Hata bildirimi Telegram'a gönderilemedi.", file=sys.stderr)
-    elif live:
+    elif live and not failed:
         try:
             ledger.finish()
         except (ValueError, sqlite3.Error, OSError) as error:
