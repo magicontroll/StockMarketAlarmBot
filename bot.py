@@ -99,7 +99,9 @@ def is_market_closed(day: date) -> bool:
 
 
 def format_alert(symbol: str, candle: Candle, result: Analysis, level: SignalLevel) -> str:
-    if level is SignalLevel.WATCH:
+    if level is SignalLevel.RADAR:
+        momentum = "düşüş serisi 5 muma ulaştı (Stoch RSI dönüşü bekleniyor)."
+    elif level is SignalLevel.WATCH:
         momentum = "Stoch RSI K, D'yi alt bölgede yukarı kesti."
     else:
         momentum = "Stoch RSI K, kesişimden sonra 20'nin üzerine çıktı."
@@ -266,7 +268,7 @@ def main() -> int:
             print(f"{now.date()} taraması zaten tamamlandı.")
             return 0
     print(f"Tarama başlangıcı {now.isoformat()}, sembol sayısı {len(symbols)}")
-    failed = False
+    failed_symbols: list[str] = []
     for symbol in symbols:
         try:
             if args.compare:
@@ -294,7 +296,7 @@ def main() -> int:
             elif None in (latest.k, latest.d, latest.bollinger_middle, latest.volume_ratio):
                 print(f"{symbol}: Gösterge için yeterli veri yok.")
                 if live and len(candles) < 32:
-                    failed = True
+                    failed_symbols.append(symbol.removesuffix(".IS"))
             else:
                 print(f"{symbol}: Yeni bildirim koşulu oluşmadı.")
         except ModuleNotFoundError as error:
@@ -305,9 +307,16 @@ def main() -> int:
             return 1
         except ValueError as error:
             print(f"{symbol}: {error}", file=sys.stderr)
-            failed = True
+            failed_symbols.append(symbol.removesuffix(".IS"))
 
-    if live and not failed:
+    failed = bool(failed_symbols)
+    if live and failed:
+        warning = f"Uyarı · {now.date():%d.%m.%Y} taramasında hata oluştu: {', '.join(failed_symbols)}"
+        try:
+            send_telegram(warning, token, chat_id)
+        except ValueError:
+            print("Hata bildirimi Telegram'a gönderilemedi.", file=sys.stderr)
+    elif live:
         try:
             ledger.finish()
         except (ValueError, sqlite3.Error, OSError) as error:

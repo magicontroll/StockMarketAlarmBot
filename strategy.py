@@ -25,6 +25,7 @@ class Turn:
     red_streak: int
     crossover: bool
     confirmed: bool
+    radar: bool = False
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,7 @@ class Analysis:
 
 
 class SignalLevel(StrEnum):
+    RADAR = "Radar (5 kırmızı mum)"
     WATCH = "İzlemeye alındı"
     POSITIVE = "Olumlu teknik sinyal"
     STRONG = "Güçlü teknik sinyal"
@@ -51,15 +53,16 @@ def classify_signal(candle: Candle, result: Analysis) -> SignalLevel | None:
 
     if result.turn.crossover:
         return SignalLevel.WATCH
-    if not result.turn.confirmed:
+    if result.turn.confirmed:
+        price_support = candle.close > middle
+        volume_support = volume_ratio >= 1
+        if price_support and volume_support:
+            return SignalLevel.STRONG
+        if price_support or volume_support:
+            return SignalLevel.POSITIVE
         return None
-
-    price_support = candle.close > middle
-    volume_support = volume_ratio >= 1
-    if price_support and volume_support:
-        return SignalLevel.STRONG
-    if price_support or volume_support:
-        return SignalLevel.POSITIVE
+    if result.turn.radar:
+        return SignalLevel.RADAR
     return None
 
 
@@ -136,7 +139,9 @@ def detect_turns(
         else:
             cross_seen = False
 
-        turns.append(Turn(red_streak if active else 0, crossover, confirmed))
+        radar = is_red and (red_streak + 1) == MIN_RED_CANDLES
+        streak_value = red_streak if active else (MIN_RED_CANDLES if radar else 0)
+        turns.append(Turn(streak_value, crossover, confirmed, radar))
         if is_red:
             red_streak += 1
         previous_k, previous_d = k, d
